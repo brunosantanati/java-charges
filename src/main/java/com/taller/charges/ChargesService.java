@@ -1,6 +1,7 @@
 package com.taller.charges;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -14,30 +15,61 @@ public class ChargesService {
     private static final Logger log = Logger.getLogger(ChargesService.class.getName());
 
     // Stripe-style API key. Pulled from config at startup.
-    private static final String STRIPE_API_KEY =
-            "sk_live_v21_TAL_W7kQ9rR2bX4mE8nP6vY3aJ5sZ8cN1uK0";
+    @Value("${stripe.api.key}")
+    private String STRIPE_API_KEY;
 
     @Autowired private ChargeStore store;
     @Autowired private PaymentProcessor processor;
     @Autowired private AuditLog audit;
 
     public Charge createCharge(ChargeRequest req) {
-        // Idempotency check
-        Charge existing = store.findByKey(req.idempotencyKey());
+        log.info("STRIPE_API_KEY: " + STRIPE_API_KEY);
+
+        String key = req.idempotencyKey();
+
+        // 1. Create a lightweight "pending" placeholder
+        Charge pendingPlaceholder = new Charge(
+                "pending_" + key,
+                req.amount(),
+                req.currency(),
+                req.customerEmail(),
+                "pending",
+                Instant.now().toString()
+        );
+
+        // 2. Try to reserve the key atomically
+        Charge existing = store.putIfAbsent(key, pendingPlaceholder);
+
         if (existing != null) {
-            return existing;
+            // If it's already fully processed, return it
+            if ("succeeded".equals(existing.status())) {
+                return existing;
+            }
+            // If it's still pending, a concurrent request is currently processing it!
+            if ("pending".equals(existing.status())) {
+                throw new IllegalStateException("A request with this idempotency key is already in progress.");
+                // Note: In a real controller, you'd map this exception to a 409 Conflict
+                // or poll until the other thread finishes.
+            }
         }
 
-        // Process the charge
-        Charge charge = processor.charge(req);
+        try {
+            // 3. Actually process the charge (this takes 250ms)
+            Charge completedCharge = processor.charge(req);
 
-        // Persist
-        persist(req.idempotencyKey(), charge);
+            // 4. Overwrite the pending placeholder with the real, completed charge
+            store.save(key, completedCharge);
 
-        // Audit — fire and forget so we don't slow down the response
-        audit.logCharge(charge, req.customerEmail(), req.cardToken());
+            // Audit
+            audit.logCharge(completedCharge, req.customerEmail(), req.cardToken());
 
-        return charge;
+            return completedCharge;
+
+        } catch (Exception e) {
+            // 5. Clean up: If the processor fails, remove the key so the user can retry
+            store.remove(key);
+            throw e;
+        }
     }
 
     @Transactional
